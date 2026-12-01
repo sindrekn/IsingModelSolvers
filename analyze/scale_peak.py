@@ -1,8 +1,13 @@
 #!/usr/bin/env python
 # encoding: utf-8
+import h5py
+import argparse
 import numpy as np
 import pandas as pd
 import scipy.optimize
+import matplotlib.pyplot as plt
+import matplotlib.cm as cm
+import plot_metrics as pm
 from dataclasses import dataclass
 from scipy.special import logsumexp
 
@@ -109,7 +114,7 @@ def multi_histogram_reweight(quantity, H, E_bins, M_bins, temps, N, n_eval=1000,
     Estimate the curve of a Blotzman distribution using multi-histogram reweighting.
 
     Parameters:
-    - quantity: The physical quantity to estimate (e.g., "suc", "dlnm", "dU")
+    - quantity: The physical quantity to estimate (e.g., "susceptibility", "dlnm", "dU")
     - H: 3D array of histograms (n_temps, n_E_bins, n_M_bins)
     - E_bins: 1D array of energy bin edges
     - M_bins: 1D array of magnetization bin edges
@@ -136,7 +141,7 @@ def multi_histogram_reweight(quantity, H, E_bins, M_bins, temps, N, n_eval=1000,
  
     logZ, D, _ = _wham_energy(H[:, valid].sum(axis=2), E, beta, logZ0)
 
-    if quantity == "suc":
+    if quantity == "susceptibility":
         H_E = H_tot.sum(axis=1)
         logA = np.log(H_tot.sum(axis=1)) - D
 
@@ -225,20 +230,19 @@ def multi_histogram_reweight(quantity, H, E_bins, M_bins, temps, N, n_eval=1000,
     out = (T_eval, data)
     return (*out, logZ) if return_logZ else out
 
-
-def jackknife_multi_histogram(quantity, E, m, temps, N, num_bins=50, block_size=100,
+def jackknife_multi_histogram(quantity, E, m, temps, N, num_bins=50, num_blocks=20,
                               n_eval=1000, i=1):
     """
     Perform a jackknife resampling on a multi-histogram dataset.
 
     Parameters:
-    - quantity: The physical quantity to estimate (e.g., "suc", "dlnm", "dU")
+    - quantity: The physical quantity to estimate (e.g., "susceptibility", "dlnm", "dU")
     - E: 2D array of energy values (n_samples, n_temps)
     - m: 2D array of magnetization values (n_samples, n_temps)
     - temps: 1D array of temperatures
     - N: System size (number of spins)
     - num_bins: Number of bins for the histograms
-    - block_size: Size of each block for the jackknife resampling
+    - num_blocks: Number of blocks for the jackknife resampling
     - n_eval: Number of evaluation points for reweighting
     - i: order of the derivative (default is 1 for first derivative)
     - verbose: If True, print progress information
@@ -251,14 +255,13 @@ def jackknife_multi_histogram(quantity, E, m, temps, N, num_bins=50, block_size=
     """
     M = np.abs(m * N)
     n_samples, n_temps = E.shape
-    if n_samples % block_size != 0:
-        n_samples = (n_samples // block_size) * block_size
-        E = E[:n_samples]
-        M = M[:n_samples]
-    
-    n_blocks = n_samples // block_size
-    if n_blocks < 2:
+    if num_blocks < 2 or n_samples < num_blocks:
         raise ValueError("Not enough samples for jackknife resampling.")
+
+    block_size = n_samples // num_blocks
+    n_samples = block_size * num_blocks
+    E = E[:n_samples]
+    M = M[:n_samples]
  
     E_bins = np.linspace(E.min(), E.max(), num_bins + 1)
     M_bins = np.linspace(M.min(), M.max(), num_bins + 1)
@@ -277,19 +280,19 @@ def jackknife_multi_histogram(quantity, E, m, temps, N, num_bins=50, block_size=
     blk = np.arange(n_samples) // block_size
     flat_blocks = (((blk[:, None] * n_temps + t) * num_bins + iE) * num_bins + iM)
 
-    Hb = np.bincount(flat_blocks.ravel(), minlength=n_blocks * n_temps * num_bins**2
-                    ).reshape(n_blocks, n_temps, num_bins, num_bins)
+    Hb = np.bincount(flat_blocks.ravel(), minlength=num_blocks * n_temps * num_bins**2
+                    ).reshape(num_blocks, n_temps, num_bins, num_bins)
 
-    jk_T_eval = np.zeros((n_blocks, n_eval))
-    jk_obs = np.zeros((n_blocks, n_eval))
+    jk_T_eval = np.zeros((num_blocks, n_eval))
+    jk_obs = np.zeros((num_blocks, n_eval))
 
-    for b in range(n_blocks):
+    for b in range(num_blocks):
         H_jack = H - Hb[b]
         jk_T_eval[b], jk_obs[b] = multi_histogram_reweight(quantity, H_jack, E_bins, M_bins, temps, N, n_eval=n_eval, i=i)
     
     obs_error = np.zeros(n_eval)
 
-    f = (n_blocks - 1) / n_blocks
+    f = (num_blocks - 1) / num_blocks
     for j in range(n_eval):
         obs_error[j] = np.sqrt(f * np.sum((jk_obs[:, j] - jk_obs[:, j].mean())**2))
 
@@ -414,148 +417,185 @@ def fit_scaling(L, X , dX, model, fixed=None, method="least_squares", options=No
         raw=res,
     )
 
-
-# To be fixed
+# ----------------------------------------------------------------------------
+# Helper functions for storing and preforming the weighted fit results
 # ----------------------------------------------------------------------------
 
-# if __name__ == "__main__":
-    # import pandas as pd
-    # import matplotlib.pyplot as plt
-    # si=1
-    # Ls = np.array([128, 192, 256])
+def preform_histogram_reweighting(args):
+    shape = len(args.energy_file)
+    Ts = np.zeros((shape, args.n_eval))
+    Vs = np.zeros((shape, args.n_eval))
+    V_errs = np.zeros((shape, args.n_eval))
+    num_blocks = np.zeros(shape, dtype=int)
+    jk_obs_all = {}
 
-    # peak_Ts = []
-    # peak_values = []
-    # peak_T_errs = []
-    # peak_value_errs = []
+    for a in range(len(args.energy_file)):
+        E = pd.read_csv(args.energy_file[a], index_col=0, header=None)
+        E = E.drop(index="temp").to_numpy()
+        m = pd.read_csv(args.file_path[a], index_col=0, header=None)
+        temps = m.loc["temp"].values
+        m = m.drop(index="temp").to_numpy()
 
-    # base_path = "/home/sindrekampennesheim/Documents/PhD/IsingModel/Output/Olivia-run1"
-    # for L in Ls:
-    #     print(f"Analyzing L={L}")
-    #     energy = base_path + f"/data/run_1/energy_lb_sigma-{si}_L{L}.csv"
-    #     temp = base_path + f"/data/run_1/temp_si-{si}.txt"
-    #     magnetization = base_path + f"/data/run_1/magnetization_lb_sigma-{si}_L{L}.csv"
-    #     save_path = base_path + f"/figs/run_1/scale_peak/energy_hist_si-{si}_L{L}.pdf"
+        if args.skip: 
+            m = m[:, 1:]
+            temps = temps[1:]
+        E = E[:, 1:]
 
-    #     E = pd.read_csv(energy, index_col=0).to_numpy()[:, 1:]
-    #     m = pd.read_csv(magnetization, index_col=0).to_numpy()[:, 1:]
-    #     temps = read_temperatures(temp)
-    #     temps = temps[1:]
+        T_eval, obs, obs_err, jk_obs = jackknife_multi_histogram(
+            args.quantity, E, m, temps, args.N[a], num_bins=args.num_bins,
+            num_blocks=args.num_blocks, n_eval=args.n_eval, i=args.deriv_order
+        )
 
-    #     block_size = 500
-    #     T_eval, obs, T_eval_err, obs_err = jackknife_multi_histogram(
-    #         "suc", E, m, temps, L**2, num_bins=50, block_size=block_size, 
-    #         n_eval=1000, i=1
-    #     )
+        print(f"Max {args.quantity} for N={args.N[a]}: {obs.max():.2f} at T={T_eval[np.argmax(obs)]:.2f}")
 
-    #     k = np.argmax(obs)
-    #     peak_T = T_eval[k]
-    #     peak_value = obs[k]
-    #     T_err = T_eval_err[k]
-    #     peak_err = obs_err[k]
+        Ts[a] = T_eval
+        Vs[a] = obs
+        V_errs[a] = obs_err
+        jk_obs_all[(a)] = jk_obs
+        num_blocks[a] = jk_obs.shape[0]
 
-    #     peak_Ts.append(peak_T)
-    #     peak_values.append(peak_value)
-    #     peak_T_errs.append(T_err)
-    #     peak_value_errs.append(peak_err)
+    return {
+        "Ts": Ts, "Vs": Vs, "V_errs": V_errs,
+        "jk_obs_all": jk_obs_all,
+        "Ns": args.N, 
+        "num_bins": args.num_bins, "n_eval": args.n_eval, "quantity": args.quantity, "deriv_order": args.deriv_order,
+        "Ls": args.L,
+    }
 
-    #     print(f"Peak temperature: {peak_T:.8f} ± {T_err:.8f}")
-    #     print(f"Peak value: {peak_value:.8f} ± {peak_err:.8f}")
- 
-    # x0, y = guess_power_law(Ls, peak_values)
+def write_data_h5(path, data, **extra_meta):
+    with h5py.File(path, "w") as f:
+        for k in ("Ts", "Vs", "V_errs", "Ls"):
+            f.create_dataset(k, data=data[k], compression="gzip")
 
-    # print(f"Guessed power law: x0={x0:.8f}, y={y:.8f}")
+        g = f.create_group("jk_obs")
+        for a, jk in data["jk_obs_all"].items():
+            L = data["Ls"][a]
+            g.create_dataset(f"L{L}", data=jk, compression="gzip")
 
-    # # m0 = peak_model(n_corr=0, x0=x0, y=y)
-    # m1 = peak_model(n_corr=1, x0=x0, y=y)
-    # # m3 = peak_model(n_corr=3, x0=x0, y=y)
- 
-    # # r0 = fit_scaling(Ls, peak_values, peak_value_errs, m0)
-    # # print(f"0th order fit: y={r0["params"]["y"]:.8f} ± {r0["errors"]["y"]:.8f}, chi^2={r0["red_chi2"]:.8f}")
+        f.attrs["num_bins"] = data["num_bins"]
+        f.attrs["n_eval"] = data["n_eval"]
+        f.attrs["quantity"] = data["quantity"]
+        f.attrs["deriv_order"] = data["deriv_order"]
+        for k, v in extra_meta.items():
+            f.attrs[k] = v
 
-    # r1 = fit_scaling(Ls, peak_values, peak_value_errs, m1, fixed={"a1": 1.0, "w1": 0.46})
-    # print(f"1st order fit: y={r1["params"]["y"]:.8f} ± {r1["errors"]["y"]:.8f}, chi^2={r1["red_chi2"]:.8f}")
-    # print(f"Non-linear scaling exponents: a1 = {r1['params']['a1']:.8f}, w1 = {r1['params']['w1']:.8f}")
+def read_data_h5(path):
+    with h5py.File(path, "r") as f:
+        data = {k: f[k][()] for k in f if k != "jk_obs"}
+        data["jk_obs"] = {k: f["jk_obs"][k][()] for k in f["jk_obs"]}
+        meta = dict(f.attrs)
+    return data, meta
 
-    # # r3 = fit_scaling(Ls, peak_values, peak_value_errs, m3)
-    # # print(f"3rd order fit: y={r3["params"]["y"]:.8f} ± {r3["errors"]["y"]:.8f}, chi^2={r3["red_chi2"]:.8f}")
+def plot_quantity_vs_T(args):
+    data = read_data_h5(args.h5)[0]
+    Ts = data["Ts"]
+    Vs = data["Vs"]
+    V_errs = data["V_errs"]
+    Ls = data["Ls"]
 
-    # L_fit = np.linspace(Ls.min(), Ls.max(), 100)
+    colors = cm.viridis(np.linspace(0, 0.7, len(args.L)))
+    markers = ["o", "s", "^", "D", "v", "P", "X", "*"]
 
-    # plt.errorbar(Ls, peak_values, peak_value_errs, fmt="o")
-    # # plt.plot(L_fit, m0.func(L_fit, r0["params"]), label="0th order")
-    # plt.plot(L_fit, m1.func(L_fit, r1["params"]), label="1st order")
-    # # plt.plot(L_fit, m3.func(L_fit, r3["params"]), label="3rd order")
-    # plt.xscale("log")
-    # plt.yscale("log")
-    # plt.xlabel(r"$\ln L$")
-    # plt.ylabel("Peak Value")
-    # plt.legend()
-    # plt.show()
+    plt.figure(figsize=(8, 6))
+    for a, L in enumerate(Ls):
+        m = pd.read_csv(args.file_path[a], index_col=0, header=None)
+        temps = m.loc["temp"].values
+        m = m.drop(index="temp").abs().to_numpy()
+
+        if args.skip:
+            m = m[:, 1:]
+            temps = temps[1:]
+
+        if args.quantity == "dlnm":
+            e = pd.read_csv(args.energy_file[a], index_col=0, header=None)
+            e = e.drop(index="temp").to_numpy()[:, 1:]
+            y, y_err, _ = pm.block_jackknife_dlnm(m, e, power=args.deriv_order, num_blocks=args.num_blocks)
+
+        elif args.quantity == "dU":
+            e = pd.read_csv(args.energy_file[a], index_col=0, header=None)
+            e = e.drop(index="temp").to_numpy()[:, 1:]
+            y, y_err, _ = pm.block_jackknife_dU(m, e, power=args.deriv_order, num_blocks=args.num_blocks)
+
+        else: 
+            stat = pm.get_metric(args.quantity, args.N[a], temps)
+            y, y_err = pm.block_jackknife(m, stat, num_blocks=args.num_blocks)
+
+        plt.errorbar(temps, y, yerr=y_err, label=f"L={L}", color=colors[a], fmt=markers[a])
+
+        plt.plot(Ts[a], Vs[a], color=colors[a], linestyle="--")
+        plt.fill_between(Ts[a], Vs[a] - V_errs[a], Vs[a] + V_errs[a], alpha=0.4, color=colors[a])
+    
+    plt.xlabel("T")
+    plt.ylabel(f"{args.quantity}")
+    plt.legend()
+    plt.grid(True)
+    
+    if args.plot_path:
+        plt.savefig(args.plot_path, dpi=300)
+    else:
+        plt.show()
 
 
+# ---------- Main ----------
+def parse_args(): 
+    p = argparse.ArgumentParser(
+        description=""
+    )
+    p.add_argument("--hw", action="store_true", 
+                   help="Run and save the histogram reweighting analysis.")
+    p.add_argument("--plot-quantity", action="store_true",
+                   help="Plot the quantity vs T from the HDF5 file.")
+
+    p.add_argument("-f", "--file-path", nargs="+",
+                   help="CSV file(s) with data, one per lattice size")
+    p.add_argument("-e", "--energy-file", nargs="+",
+                        help="CSV file(s) with total energies, one per lattice size (needed for dlnm)")
+    
+    p.add_argument("-L", "--lattice-sizes", dest="L", type=int, nargs="+",
+                   help="Lattice sizes (e.g. 8 16 32 48)")
+    p.add_argument("-N", "--num-spins", dest="N", type=int, nargs="+",
+                   help="Spins per lattice (e.g. 64 256 1024 2304)")
+
+    p.add_argument("--h5-file", dest="h5", type=str, default="hist_data.h5",
+                   help="Output/input HDF5 file for the histogram data (default: hist_data.h5)")
+    p.add_argument("--plot-path", dest="plot_path", type=str, default=None,
+                   help="Path to save the plot (default: None, show plot instead)")
+
+    p.add_argument("--skip", action="store_true",
+                   help="Skip the first column of the CSV files (e.g. for time index)")
+    p.add_argument("--quantity", choices=["susceptibility", "dlnm", "dU", "binder"],
+                   help="Quantity to analyze: susceptibility, dlnm, dU, binder")
+    p.add_argument("--num-blocks", dest="num_blocks", type=int, default=20,
+                   help="Number of blocks for jackknife resampling")
+    p.add_argument("--num-bins", dest="num_bins", type=int, default=80,
+                   help="Number of bins for histograms (default: 80)")
+    p.add_argument("--n-eval", dest="n_eval", type=int, default=10000,
+                   help="Number of evaluation points for reweighting (default: 10000)")
+    p.add_argument("--deriv-order", dest="deriv_order", type=int, default=1,
+                   help="Order of the derivative for dlnm and dU (default: 1)")
+
+    args = p.parse_args()
+
+    return args
+
+if __name__ == "__main__":
+    args = parse_args()
+
+    if args.hw:
+        if not args.file_path or not args.energy_file or not args.N or not args.L or not args.num_blocks:
+            raise ValueError("Please provide --file-path, --energy-file, --num-spins, --lattice-sizes, and --num_blocks when using --hw.")
+        if len(args.file_path) != len(args.energy_file) or len(args.file_path) != len(args.N) != len(args.N):
+            raise ValueError("The number of --file-path, --energy-file and --num-spins must match.")
+        if args.quantity is None:
+            raise ValueError("Please specify the quantity to analyze using --quantity.")
+        data = preform_histogram_reweighting(args)
+
+        write_data_h5(args.h5, data)
+
+    if args.plot_quantity:
+        plot_quantity_vs_T(args)
 
 
-
-
-
-
-
-
-
-    # import pandas as pd
-    # import matplotlib.pyplot as plt
-    # plt.figure(figsize=(11, 8))
-
-    # # --- Config ---
-    # BASE = "/home/sindrekampennesheim/Documents/PhD/IsingModel/Output/Olivia-run1"
-    # SIZES = [64, 128, 192, 256]
-    # COLORS = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728"]
-    # SIGMA_IDX = 0
-    # BLOCK_SIZE = 500
-
-    # fig, ax = plt.subplots(figsize=(11, 8))
-
-    # for L, color in zip(SIZES, COLORS):
-    #     N = L**2
-    #     data_dir = f"{BASE}/data/run_1"
-
-    #     E = pd.read_csv(f"{data_dir}/energy_lb_sigma-{SIGMA_IDX}_L{L}.csv", index_col=0).to_numpy()[:, 1:]
-    #     m = pd.read_csv(f"{data_dir}/magnetization_lb_sigma-{SIGMA_IDX}_L{L}.csv", index_col=0).to_numpy()[:, 1:]
-    #     temps = read_temperatures(f"{data_dir}/temp_si-{SIGMA_IDX}.txt")[1:]
-
-    #     # Multi-histogram reweighted susceptibility
-    #     T_eval, obs, obs_err, _ = jackknife_multi_histogram(
-    #         "suc", E, m, temps, N,
-    #         num_bins=50, block_size=BLOCK_SIZE, n_eval=1000, i=1,
-    #     )
-
-    #     k = np.argmax(obs)
-    #     peak_T, peak_val, peak_err = T_eval[k], obs[k], obs_err[k]
-    #     print(f"L={L}: peak chi = {peak_val:.8f} ± {peak_err:.8f} at T = {peak_T:.4f}")
-
-    #     # Direct (non-reweighted) susceptibility at simulated temperatures
-    #     m = np.abs(m)
-    #     suc, suc_err = block_jackknife(m, lambda M: (M[2] - M[1]**2) * N / temps)
-
-    #     # Direct estimates
-    #     ax.errorbar(temps, suc, yerr=suc_err, fmt="d", ms=4, color=color,
-    #                 alpha=0.7, capsize=2, linestyle="none")
-
-    #     # Reweighted curve + error band
-    #     ax.plot(T_eval, obs, "-", color=color, lw=1.8, label=f"$L={L}$")
-    #     ax.fill_between(T_eval, obs - obs_err, obs + obs_err, color=color, alpha=0.2)
-
-    #     # Peak marker
-    #     ax.errorbar(peak_T, peak_val, yerr=peak_err, fmt="o", ms=7, color=color,
-    #                 mec="black", capsize=3, zorder=5)
-
-    # ax.set_xlabel("Temperature $T$", fontsize=13)
-    # ax.set_ylabel(r"Susceptibility $\chi$", fontsize=13)
-    # ax.legend(title="System size", fontsize=11, frameon=False)
-    # ax.grid(alpha=0.3)
-    # fig.tight_layout()
-    # plt.show()
 
 
 

@@ -9,7 +9,7 @@ from matplotlib.ticker import FormatStrFormatter
 from scipy.interpolate import PchipInterpolator
 import scale_peak as sp
 
-def block_jackknife(x, stat, n_blocks=20, return_replicates=False):
+def block_jackknife(x, stat, num_blocks=20, return_replicates=False):
     """
     Returns the jackknife estimate of the statistic and its error.
 
@@ -24,19 +24,19 @@ def block_jackknife(x, stat, n_blocks=20, return_replicates=False):
     Role: Generated the block jackknife function 
     for computing statistics and errors from data.
     """
-    n = (x.shape[0] // n_blocks) * n_blocks
-    b = n // n_blocks
+    n = (x.shape[0] // num_blocks) * num_blocks
+    b = n // num_blocks
     x = x[:n]
-    S = {k: (x**k).reshape(n_blocks, b, -1).sum(axis=1) for k in (1, 2, 4)}
+    S = {k: (x**k).reshape(num_blocks, b, -1).sum(axis=1) for k in (1, 2, 4)}
     full = {k: S[k].sum(axis=0) / n for k in S}
     loo  = {k: (S[k].sum(axis=0) - S[k]) / (n - b) for k in S}
     theta, theta_i = stat(full), stat(loo)
-    err = np.sqrt((n_blocks - 1) * np.var(theta_i, axis=0, ddof=0))
+    err = np.sqrt((num_blocks - 1) * np.var(theta_i, axis=0, ddof=0))
     if return_replicates:
         return theta, err, theta_i
     return theta, err
 
-def block_jackknife_dlnm(m, E, power=1, n_blocks=20, sign=-1):
+def block_jackknife_dlnm(m, E, power=1, num_blocks=20, sign=-1):
     """
     d ln<|m|^i>/dbeta = sign * ( <|m|^i E>/<|m|^i> - <E> )
 
@@ -51,13 +51,13 @@ def block_jackknife_dlnm(m, E, power=1, n_blocks=20, sign=-1):
     Role: Generated the block_jackknife_dlnm function for computing
     the derivative of the logarithm of the magnetization with respect to beta.
     """
-    n = (m.shape[0] // n_blocks) * n_blocks
-    b = n // n_blocks
+    n = (m.shape[0] // num_blocks) * num_blocks
+    b = n // num_blocks
     mi = np.abs(m[:n]) ** power
     E = E[:n]
 
     def binsum(a):
-        return a.reshape(n_blocks, b, -1).sum(axis=1)
+        return a.reshape(num_blocks, b, -1).sum(axis=1)
 
     S = {"m": binsum(mi), "mE": binsum(mi * E), "E": binsum(E)}
     full = {k: v.sum(axis=0) / n for k, v in S.items()}
@@ -65,10 +65,10 @@ def block_jackknife_dlnm(m, E, power=1, n_blocks=20, sign=-1):
 
     stat = lambda M: sign * (M["mE"] / M["m"] - M["E"])
     theta, theta_i = stat(full), stat(loo)
-    err = np.sqrt((n_blocks - 1) * np.var(theta_i, axis=0, ddof=0))
+    err = np.sqrt((num_blocks - 1) * np.var(theta_i, axis=0, ddof=0))
     return theta, err, theta_i
 
-def block_jackknife_dU(m, E, power=1, n_blocks=20):
+def block_jackknife_dU(m, E, power=1, num_blocks=20):
     """
     d U_i/dbeta = 2 <|m|^i> <|m|^i E> / (3 <|m|^i>^3) - (<|m|^{2i} E> - <|m|^{2i}> <E>) / (3 <|m|^i>^2)
 
@@ -83,13 +83,13 @@ def block_jackknife_dU(m, E, power=1, n_blocks=20):
     Role: Generated the block_jackknife_dlnm function for computing
     the derivative of the logarithm of the magnetization with respect to beta.
     """
-    n = (m.shape[0] // n_blocks) * n_blocks
-    b = n // n_blocks
+    n = (m.shape[0] // num_blocks) * num_blocks
+    b = n // num_blocks
     mi = np.abs(m[:n]) ** power
     E = E[:n]
 
     def binsum(a):
-        return a.reshape(n_blocks, b, -1).sum(axis=1)
+        return a.reshape(num_blocks, b, -1).sum(axis=1)
 
     S = {"m": binsum(mi), "mE": binsum(mi * E), "E": binsum(E), "m2": binsum(mi**2), "m2E": binsum(mi**2 * E)}
     full = {k: v.sum(axis=0) / n for k, v in S.items()}
@@ -97,7 +97,7 @@ def block_jackknife_dU(m, E, power=1, n_blocks=20):
 
     stat = lambda M: 2 * M["m2"] * (M["m"]*M["E"] - M["mE"]) / (3*M["m"]**3) + (M["m2E"] - M["m2"]*M["E"]) / (3*M["m"]**2)
     theta, theta_i = stat(full), stat(loo)
-    err = np.sqrt((n_blocks - 1) * np.var(theta_i, axis=0, ddof=0))
+    err = np.sqrt((num_blocks - 1) * np.var(theta_i, axis=0, ddof=0))
     return theta, err, theta_i
 
 def crossing_point(T, U1, U2, window, target=None):
@@ -493,24 +493,27 @@ if __name__ == "__main__":
             input_array = df.to_numpy()
 
         if args.skip:
-            input_array = input_array[:, 1:]  # Skip the first temp (equilibration)
+            input_array = input_array[:, 1:] 
             temps = temps[1:]
 
         if args.metric == "dlnm":
-            E = pd.read_csv(args.energy_file[i], index_col=0).to_numpy()
-            E = E[:, 1:]  # Skip the first temp (equilibration)
+            E = pd.read_csv(args.energy_file[i], index_col=0, header=None)
+            E = E.drop(index="temp").to_numpy()
+            E = E[:, 1:] 
 
             parameter, parameter_error, theta_i = block_jackknife_dlnm(
-                input_array, E, power=args.power, n_blocks=args.bins)
+                input_array, E, power=args.power, num_blocks=args.bins)
         elif args.metric == "dU":
-            E = pd.read_csv(args.energy_file[i], index_col=0).to_numpy()
-            E = E[:, 1:]  # Skip the first temp (equilibration)
+            E = pd.read_csv(args.energy_file[i], index_col=0, header=None)
+            E = E.drop(index="temp").to_numpy()
+            E = E[:, 1:] 
 
             parameter, parameter_error, theta_i = block_jackknife_dU(
-                input_array, E, power=args.power, n_blocks=args.bins)
+                input_array, E, power=args.power, num_blocks=args.bins)
         elif args.metric == "binder": 
-            E = pd.read_csv(args.energy_file[i], index_col=0).to_numpy()
-            E = E[:, 1:]  # Skip the first temp (equilibration)
+            E = pd.read_csv(args.energy_file[i], index_col=0, header=None)
+            E = E.drop(index="temp").to_numpy()
+            E = E[:, 1:] 
 
             T_eval, curve, curve_err, theta_i = sp.jackknife_multi_histogram(
                 "binder", E, input_array, temps, args.N[i]
@@ -521,13 +524,13 @@ if __name__ == "__main__":
 
             stat = get_metric(args.metric, args.N[i], temps)
             parameter, parameter_error, _ = block_jackknife(
-                input_array, stat, n_blocks=args.bins, return_replicates=True)
+                input_array, stat, num_blocks=args.bins, return_replicates=True)
 
         else: 
             stat = get_metric(args.metric, args.N[i], temps)
             
             parameter, parameter_error, theta_i = block_jackknife(
-                input_array, stat, n_blocks=args.bins, return_replicates=True)
+                input_array, stat, num_blocks=args.bins, return_replicates=True)
 
         parameter_data.append(parameter)
         parameter_errors.append(parameter_error)
