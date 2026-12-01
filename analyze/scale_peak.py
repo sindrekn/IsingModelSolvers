@@ -1,6 +1,5 @@
 #!/usr/bin/env python
 # encoding: utf-8
-
 import numpy as np
 import pandas as pd
 import scipy.optimize
@@ -99,23 +98,6 @@ def _wham_energy(H_E, E, beta, logZ0=None, max_iterations=1000, tol=1e-6):
             break
     D = logsumexp(A + (logn - logZ)[:, None], axis=0)
     return logZ, D, logH_tot
-
-# ----------------------------------------------------------------------------
-# Helper functions, mat be called directly
-# ----------------------------------------------------------------------------
-
-def read_temperatures(temp_file):
-    """
-    Reads temperatures from a file and returns them as a numpy array.
-    """
-    temps = []
-    with open(temp_file, "r") as f:
-        next(f)  # Skip header
-        for line in f:
-            parts = line.strip().split()
-            if len(parts) > 1:
-                temps.append(float(parts[1]))
-    return np.array(temps)
 
 # ----------------------------------------------------------------------------
 # Histogram reweighting using WHAM and jackknife resampling
@@ -219,6 +201,27 @@ def multi_histogram_reweight(quantity, H, E_bins, M_bins, temps, N, n_eval=1000,
 
         data = 2*m2*dm / (3*m**3) - dm2 / (3*m**2) 
 
+    elif quantity == "binder": 
+        H_E = H_tot.sum(axis=1)
+        logA = np.log(H_tot.sum(axis=1)) - D
+
+        m_2_E = (H_tot @ m_c**2) / H_E
+        m_4_E = (H_tot @ m_c**(4)) / H_E
+    
+        T_eval = np.linspace(temps.min(), temps.max(), n_eval)
+        be = (1.0 / T_eval)[:, None]
+        lw = logA[None, :] - be * E[None, :]
+        lw -= lw.max(axis=1, keepdims=True)
+        w = np.exp(lw)
+
+        def mean(X):
+            return (w @ X) / w.sum(axis=1)
+
+        m2 = mean(m_2_E)
+        m4 = mean(m_4_E)
+
+        data = 1 - m4 / (3 * m2**2) 
+
     out = (T_eval, data)
     return (*out, logZ) if return_logZ else out
 
@@ -230,8 +233,8 @@ def jackknife_multi_histogram(quantity, E, m, temps, N, num_bins=50, block_size=
 
     Parameters:
     - quantity: The physical quantity to estimate (e.g., "suc", "dlnm", "dU")
-    - E: 1D array of energy values
-    - m: 1D array of magnetization values
+    - E: 2D array of energy values (n_samples, n_temps)
+    - m: 2D array of magnetization values (n_samples, n_temps)
     - temps: 1D array of temperatures
     - N: System size (number of spins)
     - num_bins: Number of bins for the histograms
@@ -412,37 +415,10 @@ def fit_scaling(L, X , dX, model, fixed=None, method="least_squares", options=No
     )
 
 
-# To be removed
+# To be fixed
 # ----------------------------------------------------------------------------
 
-def block_jackknife(x, stat, n_blocks=20, return_replicates=False):
-    """
-    Returns the jackknife estimate of the statistic and its error.
-
-    x: data of size (n_samples, n_T) 
-    stat: function of moment dict -> (n_T,) array 
-    (Ex of stat: stat = lambda M: 1.0 - M[4] / (3.0 * M[2]**2), 
-    the Binder cumulant)
-    
-    LLM-assisted
-    ------------
-    Tool: Claude (October 2026)
-    Role: Generated the block jackknife function 
-    for computing statistics and errors from data.
-    """
-    n = (x.shape[0] // n_blocks) * n_blocks
-    b = n // n_blocks
-    x = x[:n]
-    S = {k: (x**k).reshape(n_blocks, b, -1).sum(axis=1) for k in (1, 2, 4)}
-    full = {k: S[k].sum(axis=0) / n for k in S}
-    loo  = {k: (S[k].sum(axis=0) - S[k]) / (n - b) for k in S}
-    theta, theta_i = stat(full), stat(loo)
-    err = np.sqrt((n_blocks - 1) * np.var(theta_i, axis=0, ddof=0))
-    if return_replicates:
-        return theta, err, theta_i
-    return theta, err
-
-if __name__ == "__main__":
+# if __name__ == "__main__":
     # import pandas as pd
     # import matplotlib.pyplot as plt
     # si=1
@@ -527,59 +503,59 @@ if __name__ == "__main__":
 
 
 
-    import pandas as pd
-    import matplotlib.pyplot as plt
-    plt.figure(figsize=(11, 8))
+    # import pandas as pd
+    # import matplotlib.pyplot as plt
+    # plt.figure(figsize=(11, 8))
 
-    # --- Config ---
-    BASE = "/home/sindrekampennesheim/Documents/PhD/IsingModel/Output/Olivia-run1"
-    SIZES = [64, 128, 192, 256]
-    COLORS = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728"]
-    SIGMA_IDX = 0
-    BLOCK_SIZE = 500
+    # # --- Config ---
+    # BASE = "/home/sindrekampennesheim/Documents/PhD/IsingModel/Output/Olivia-run1"
+    # SIZES = [64, 128, 192, 256]
+    # COLORS = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728"]
+    # SIGMA_IDX = 0
+    # BLOCK_SIZE = 500
 
-    fig, ax = plt.subplots(figsize=(11, 8))
+    # fig, ax = plt.subplots(figsize=(11, 8))
 
-    for L, color in zip(SIZES, COLORS):
-        N = L**2
-        data_dir = f"{BASE}/data/run_1"
+    # for L, color in zip(SIZES, COLORS):
+    #     N = L**2
+    #     data_dir = f"{BASE}/data/run_1"
 
-        E = pd.read_csv(f"{data_dir}/energy_lb_sigma-{SIGMA_IDX}_L{L}.csv", index_col=0).to_numpy()[:, 1:]
-        m = pd.read_csv(f"{data_dir}/magnetization_lb_sigma-{SIGMA_IDX}_L{L}.csv", index_col=0).to_numpy()[:, 1:]
-        temps = read_temperatures(f"{data_dir}/temp_si-{SIGMA_IDX}.txt")[1:]
+    #     E = pd.read_csv(f"{data_dir}/energy_lb_sigma-{SIGMA_IDX}_L{L}.csv", index_col=0).to_numpy()[:, 1:]
+    #     m = pd.read_csv(f"{data_dir}/magnetization_lb_sigma-{SIGMA_IDX}_L{L}.csv", index_col=0).to_numpy()[:, 1:]
+    #     temps = read_temperatures(f"{data_dir}/temp_si-{SIGMA_IDX}.txt")[1:]
 
-        # Multi-histogram reweighted susceptibility
-        T_eval, obs, obs_err, _ = jackknife_multi_histogram(
-            "suc", E, m, temps, N,
-            num_bins=50, block_size=BLOCK_SIZE, n_eval=1000, i=1,
-        )
+    #     # Multi-histogram reweighted susceptibility
+    #     T_eval, obs, obs_err, _ = jackknife_multi_histogram(
+    #         "suc", E, m, temps, N,
+    #         num_bins=50, block_size=BLOCK_SIZE, n_eval=1000, i=1,
+    #     )
 
-        k = np.argmax(obs)
-        peak_T, peak_val, peak_err = T_eval[k], obs[k], obs_err[k]
-        print(f"L={L}: peak chi = {peak_val:.8f} ± {peak_err:.8f} at T = {peak_T:.4f}")
+    #     k = np.argmax(obs)
+    #     peak_T, peak_val, peak_err = T_eval[k], obs[k], obs_err[k]
+    #     print(f"L={L}: peak chi = {peak_val:.8f} ± {peak_err:.8f} at T = {peak_T:.4f}")
 
-        # Direct (non-reweighted) susceptibility at simulated temperatures
-        m = np.abs(m)
-        suc, suc_err = block_jackknife(m, lambda M: (M[2] - M[1]**2) * N / temps)
+    #     # Direct (non-reweighted) susceptibility at simulated temperatures
+    #     m = np.abs(m)
+    #     suc, suc_err = block_jackknife(m, lambda M: (M[2] - M[1]**2) * N / temps)
 
-        # Direct estimates
-        ax.errorbar(temps, suc, yerr=suc_err, fmt="d", ms=4, color=color,
-                    alpha=0.7, capsize=2, linestyle="none")
+    #     # Direct estimates
+    #     ax.errorbar(temps, suc, yerr=suc_err, fmt="d", ms=4, color=color,
+    #                 alpha=0.7, capsize=2, linestyle="none")
 
-        # Reweighted curve + error band
-        ax.plot(T_eval, obs, "-", color=color, lw=1.8, label=f"$L={L}$")
-        ax.fill_between(T_eval, obs - obs_err, obs + obs_err, color=color, alpha=0.2)
+    #     # Reweighted curve + error band
+    #     ax.plot(T_eval, obs, "-", color=color, lw=1.8, label=f"$L={L}$")
+    #     ax.fill_between(T_eval, obs - obs_err, obs + obs_err, color=color, alpha=0.2)
 
-        # Peak marker
-        ax.errorbar(peak_T, peak_val, yerr=peak_err, fmt="o", ms=7, color=color,
-                    mec="black", capsize=3, zorder=5)
+    #     # Peak marker
+    #     ax.errorbar(peak_T, peak_val, yerr=peak_err, fmt="o", ms=7, color=color,
+    #                 mec="black", capsize=3, zorder=5)
 
-    ax.set_xlabel("Temperature $T$", fontsize=13)
-    ax.set_ylabel(r"Susceptibility $\chi$", fontsize=13)
-    ax.legend(title="System size", fontsize=11, frameon=False)
-    ax.grid(alpha=0.3)
-    fig.tight_layout()
-    plt.show()
+    # ax.set_xlabel("Temperature $T$", fontsize=13)
+    # ax.set_ylabel(r"Susceptibility $\chi$", fontsize=13)
+    # ax.legend(title="System size", fontsize=11, frameon=False)
+    # ax.grid(alpha=0.3)
+    # fig.tight_layout()
+    # plt.show()
 
 
 

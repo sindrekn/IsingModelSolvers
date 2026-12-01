@@ -2,6 +2,7 @@ import os
 import argparse
 import numpy as np
 import pandas as pd
+import plot_metrics as pm
 from sklearn.model_selection import train_test_split
 from tensorflow import keras
 from tensorflow.keras import layers, callbacks
@@ -41,18 +42,8 @@ def load_packed(path, num_spins):
         return np.empty((0, (num_spins + 63) // 64), dtype="<u8")
     return np.stack(chunks)
 
-def read_temperatures(temp_file):
-    temps = []
-    with open(temp_file, "r") as f:
-        next(f)
-        for line in f:
-            parts = line.strip().split()
-            if len(parts) > 1:
-                temps.append(float(parts[1]))
-    return np.array(temps)
-
 def load_data(DATA_PATH, N_NODES, N_RUNS, TEMP_FILE):
-    temps = read_temperatures(TEMP_FILE)[1:]
+    temps = pm.read_temperatures(TEMP_FILE)[1:]
     packed_by_temp = []
     for i in range(len(temps)):
         runs = [load_packed(os.path.join(DATA_PATH, f"temp_{i}/Snapshots_{r}.dat"), N_NODES)
