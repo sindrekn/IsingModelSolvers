@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 # encoding: utf-8
 import h5py
+import json
 import argparse
 import numpy as np
 import pandas as pd
@@ -486,6 +487,28 @@ def read_data_h5(path):
         meta = dict(f.attrs)
     return data, meta
 
+def _to_serializable(obj):
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    if isinstance(obj, (np.floating, np.integer)):
+        return obj.item()
+    if isinstance(obj, np.bool_):
+        return bool(obj)
+    if isinstance(obj, dict):
+        return {str(k): _to_serializable(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_to_serializable(v) for v in obj]
+    return obj
+
+def save_fit(result, path):
+    out = {k: v for k, v in result.items() if k != "raw"}   # drop OptimizeResult
+    with open(path, "w") as f:
+        json.dump(_to_serializable(out), f, indent=2)
+
+def load_fit(path):
+    with open(path) as f:
+        return json.load(f)
+
 def plot_quantity_vs_T(args):
     data = read_data_h5(args.h5)[0]
     Ts = data["Ts"]
@@ -535,6 +558,57 @@ def plot_quantity_vs_T(args):
     else:
         plt.show()
 
+def scale_peaks(args):
+    data = read_data_h5(args.h5)[0]
+    Ls = data["Ls"]
+    fitted_data = data["Vs"]
+    fitted_errs = data["V_errs"]
+
+    peak_values = np.array([np.max(fitted_data[a]) for a in range(len(Ls))])
+    peak_errors = np.array([fitted_errs[a, np.argmax(fitted_data[a])] for a in range(len(Ls))])
+
+    x0, y = guess_power_law(Ls, peak_values)
+
+    model = peak_model(n_corr=args.n_corr, x0=x0, y=y)
+
+    if args.a1 != 0 and args.w1 != 0: 
+        r1 = fit_scaling(Ls, peak_values, peak_errors, model, fixed={"a1": args.a1, "w1": args.w1})
+    else: 
+        r1 = fit_scaling(Ls, peak_values, peak_errors, model)
+
+    save_fit(r1, args.save_fit)
+
+def plot_peak_scaling(args): 
+    colors = cm.viridis(np.linspace(0, 0.7, len(args.save_fit_paths)))
+    markers = ["o", "s", "^", "D", "v", "P", "X", "*", "8"]
+
+    plt.figure(figsize=(8, 6))
+    model = peak_model(n_corr=args.n_corr)
+
+    Ls = args.L
+    L_fit = np.linspace(min(Ls), max(Ls), 100)
+    for i in range(len(args.save_fit_paths)): 
+        r1 = load_fit(f"{args.save_fit_paths[i]}.json")
+        plt.plot(L_fit, model.func(L_fit, r1["params"]), color=colors[i], linestyle="--")
+
+        data = read_data_h5(f"{args.save_fit_paths[i]}.h5")[0]
+        data_values = np.array(data["Vs"])
+        data_err = np.array(data["V_errs"])
+        peak_values = np.array([np.max(data_values[a]) for a in range(len(data_values))])
+        peak_errors = np.array([data_err[a, np.argmax(data_values[a])] for a in range(len(data_err))])
+
+        plt.errorbar(Ls, peak_values, yerr=peak_errors, color=colors[i], fmt=markers[i])
+
+    plt.xscale("log")
+    plt.yscale("log")
+    plt.xlabel(r"$\ln L$")
+    plt.ylabel(args.ylabel)
+    plt.grid(True)
+    
+    if args.plot_path:
+        plt.savefig(args.plot_path, dpi=300)
+    else:
+        plt.show()
 
 # ---------- Main ----------
 def parse_args(): 
@@ -545,6 +619,10 @@ def parse_args():
                    help="Run and save the histogram reweighting analysis.")
     p.add_argument("--plot-quantity", action="store_true",
                    help="Plot the quantity vs T from the HDF5 file.")
+    p.add_argument("--fit-scaling", action="store_true",
+                   help="Fit the scaling behavior of the quantity.")
+    p.add_argument("--plot-peak", action="store_true",
+                   help="Plot the peak values vs lattice size.")
 
     p.add_argument("-f", "--file-path", nargs="+",
                    help="CSV file(s) with data, one per lattice size")
@@ -560,6 +638,10 @@ def parse_args():
                    help="Output/input HDF5 file for the histogram data (default: hist_data.h5)")
     p.add_argument("--plot-path", dest="plot_path", type=str, default=None,
                    help="Path to save the plot (default: None, show plot instead)")
+    p.add_argument("--save-fit", dest="save_fit", type=str, default=None,
+                   help="Path to save the fit results (default: None, don't save)")
+    p.add_argument("--save-fit-paths", dest="save_fit_paths", type=str, nargs="+",
+                   help="Path to save the fit results to be plotted")
 
     p.add_argument("--skip", action="store_true",
                    help="Skip the first column of the CSV files (e.g. for time index)")
@@ -573,6 +655,16 @@ def parse_args():
                    help="Number of evaluation points for reweighting (default: 10000)")
     p.add_argument("--deriv-order", dest="deriv_order", type=int, default=1,
                    help="Order of the derivative for dlnm and dU (default: 1)")
+    
+    p.add_argument("--n-corr", dest="n_corr", type=int, default=0,
+                   help="Number of correlations to include in the model (default: 0)")
+    p.add_argument("--a1", dest="a1", type=float, default=0.0,
+                   help="First parameter for the scaling model (default: 0.0)")
+    p.add_argument("--w1", dest="w1", type=float, default=0.0,
+                   help="Second parameter for the scaling model (default: 0.0)")
+
+    p.add_argument("--ylabel", dest="ylabel", type=str, default="",
+                   help="Label for the y-axis (default: '')")
 
     args = p.parse_args()
 
@@ -595,14 +687,9 @@ if __name__ == "__main__":
     if args.plot_quantity:
         plot_quantity_vs_T(args)
 
+    if args.fit_scaling: 
+        scale_peaks(args)
 
-
-
-
-
-
-
-
-
-
+    if args.plot_peak:
+        plot_peak_scaling(args)
 
