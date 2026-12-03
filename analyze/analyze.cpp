@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -393,6 +394,30 @@ std::vector<double> return_energyLRIM(const std::string& filepath, int num_spins
     return e;
 }
 
+std::vector<double> read_temperatures(const std::string& temp_file) {
+    std::ifstream f(temp_file);
+    if (!f.is_open()) {
+        throw std::runtime_error("Could not open file: " + temp_file);
+    }
+
+    std::vector<double> temps;
+    std::string line;
+
+    // Skip header
+    std::getline(f, line);
+
+    while (std::getline(f, line)) {
+        std::istringstream iss(line);
+        std::string first, second;
+        if (iss >> first >> second) {
+            temps.push_back(std::stod(second));
+        }
+    }
+    f.close();
+
+    return temps;
+}
+
 // NOTE: 2D only (L = sqrt(N)).
 std::vector<int64_t> build_regions(int64_t N, int64_t A)
 {
@@ -471,12 +496,13 @@ struct Args {
     double b = 0.0;
     double sigma = 0.0;
     std::string dir_path;
+    std::string temp_path;
     std::string save_path;
 };
 
 // Writes columns temp_0..temp_{n-1}, rows snapshot_0..snapshot_{m-1},
 // matching pandas' to_csv(index=True) layout.
-void write_csv(const std::string& save_path, const std::vector<std::vector<double>>& columns) {
+void write_csv(const std::string& save_path, const std::vector<std::vector<double>>& columns, const std::vector<double>& temperatures) {
     const size_t rows = columns.empty() ? 0 : columns[0].size();
     for (size_t t = 0; t < columns.size(); ++t) {
         if (columns[t].size() != rows) {
@@ -493,8 +519,8 @@ void write_csv(const std::string& save_path, const std::vector<std::vector<doubl
     if (!out.is_open()) throw std::runtime_error("Failed to open for writing: " + save_path);
     out << std::setprecision(std::numeric_limits<double>::max_digits10);
 
-    out << "";
-    for (size_t t = 0; t < columns.size(); ++t) out << ",temp_" << t;
+    out << "temp";
+    for (size_t t = 0; t < columns.size(); ++t) out << "," << temperatures[t];
     out << "\n";
     for (size_t r = 0; r < rows; ++r) {
         out << "snapshot_" << r;
@@ -506,6 +532,7 @@ void write_csv(const std::string& save_path, const std::vector<std::vector<doubl
 template <typename Observable>
 void save_observable(const Args& args, Observable&& obs) {
     std::vector<std::vector<double>> columns(args.num_temps);
+    const auto temperatures = read_temperatures(args.temp_path);
     for (int temp = 0; temp < args.num_temps; ++temp) {
         for (int run = 0; run < args.num_runs; ++run) {
             const std::string filename = args.dir_path + "/temp_" + std::to_string(temp) +
@@ -514,7 +541,7 @@ void save_observable(const Args& args, Observable&& obs) {
             columns[temp].insert(columns[temp].end(), v.begin(), v.end());
         }
     }
-    write_csv(args.save_path, columns);
+    write_csv(args.save_path, columns, temperatures);
 }
 
 void save_magnetization(const Args& args) {
@@ -590,6 +617,7 @@ Args parse_args(int argc, char** argv) {
         else if (a == "-b" || a == "--b") { args.b = std::stod(need_value(i)); }
         else if (a == "--sigma") { args.sigma = std::stod(need_value(i)); }
         else if (a == "--dir-path") { args.dir_path = need_value(i); }
+        else if (a == "--temp-path") { args.temp_path = need_value(i); }
         else if (a == "--save-path") { args.save_path = need_value(i); }
         else throw std::invalid_argument("Unknown argument: " + a);
     }

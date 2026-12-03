@@ -28,6 +28,6 @@ g++ -O3 -Wall -shared -std=c++17 -fPIC \
     file_reader.cpp \
     -o file_reader$(python3-config --extension-suffix)
 
-# To compile lattize_analytics.cpp: 
+# To compile analyze.cpp: 
 g++ -O3 -march=native -std=c++17 analyze.cpp -o analyze -lfftw3
 
