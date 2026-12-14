@@ -8,8 +8,9 @@ from pathlib import Path
 from matplotlib.ticker import FormatStrFormatter
 from scipy.interpolate import PchipInterpolator
 import scale_peak as sp
+import json
 
-def block_jackknife(x, stat, num_blocks=20, return_replicates=False):
+def block_jackknife(x, stat, T=None, num_blocks=20, return_replicates=False):
     """
     Returns the jackknife estimate of the statistic and its error.
 
@@ -24,13 +25,19 @@ def block_jackknife(x, stat, num_blocks=20, return_replicates=False):
     Role: Generated the block jackknife function 
     for computing statistics and errors from data.
     """
+    if T is not None:
+        T = np.asarray(T, dtype=float)
+        call = lambda M: stat(M, T)
+    else:
+        call = stat
+
     n = (x.shape[0] // num_blocks) * num_blocks
     b = n // num_blocks
     x = x[:n]
     S = {k: (x**k).reshape(num_blocks, b, -1).sum(axis=1) for k in (1, 2, 4)}
     full = {k: S[k].sum(axis=0) / n for k in S}
     loo  = {k: (S[k].sum(axis=0) - S[k]) / (n - b) for k in S}
-    theta, theta_i = stat(full), stat(loo)
+    theta, theta_i = call(full), call(loo)
     err = np.sqrt((num_blocks - 1) * np.var(theta_i, axis=0, ddof=0))
     if return_replicates:
         return theta, err, theta_i
@@ -100,58 +107,52 @@ def block_jackknife_dU(m, E, power=1, num_blocks=20):
     err = np.sqrt((num_blocks - 1) * np.var(theta_i, axis=0, ddof=0))
     return theta, err, theta_i
 
-def crossing_point(T, U1, U2, window, target=None):
+def _prepare(T, U, window):
+    T = np.asarray(T, dtype=float)
+    U = np.asarray(U, dtype=float)
+    mask = (T >= window[0]) & (T <= window[1]) & np.isfinite(T) & np.isfinite(U)
+    T, U = T[mask], U[mask]
+    order = np.argsort(T)
+    T, U = T[order], U[order]
+    if np.any(np.diff(T) <= 0):
+        raise ValueError("Temperatures must be unique.")
+    return T, U
+
+def crossing_point(T1, U1, T2, U2, window, target=None, n_grid=None):
     """
-    Crossing of two curves: polynomial fit in window, then roots of the difference.
-    T: (n_T,) array of temperatures
-    U1, U2: (n_T,) arrays of observables
-    window: (T_min, T_max) tuple for the fitting range
-    deg: degree of the polynomial fit
-    Returns the crossing temperature or np.nan if no crossing is found.
-
-    LLM-assisted
-    ------------
-    Tool: Claude (October 2026)
-    Role: Generated the initial layout structure, which later was modified and 
-    improved by the user
+    Crossing of two curves sampled on different temperature grids.
+    Each curve is PCHIP-interpolated separately, both are evaluated on a
+    common grid in the overlap of their data ranges (within `window`),
+    and the roots of the difference are found.
+    Returns the crossing temperature or np.nan if none is found.
     """
-    T = np.asarray(T)
-    U1 = np.asarray(U1)
-    U2 = np.asarray(U2)
+    T1w, U1w = _prepare(T1, U1, window)
+    T2w, U2w = _prepare(T2, U2, window)
 
-    # Select fitting window
-    mask = (
-        (T >= window[0]) &
-        (T <= window[1]) &
-        np.isfinite(T) &
-        np.isfinite(U1) &
-        np.isfinite(U2)
-    )
-
-    Tw = T[mask]
-    dU = U1[mask] - U2[mask]
-
-    if len(Tw) < 2:
+    if len(T1w) < 2 or len(T2w) < 2:
         return np.nan
 
-    # Sort temperatures
-    order = np.argsort(Tw)
-    Tw = Tw[order]
-    dU = dU[order]
+    # Overlap of the two data ranges (no extrapolation)
+    lo = max(T1w.min(), T2w.min())
+    hi = min(T1w.max(), T2w.max())
+    if lo >= hi:
+        return np.nan
 
-    if np.any(np.diff(Tw) <= 0):
-        raise ValueError("Temperatures must be unique.")
+    f1 = PchipInterpolator(T1w, U1w)
+    f2 = PchipInterpolator(T2w, U2w)
 
-    # Interpolate the difference between the curves
-    interpolator = PchipInterpolator(Tw, dU)
+    # Common grid: union of both original points inside the overlap,
+    # optionally densified
+    Tc = np.union1d(T1w, T2w)
+    Tc = Tc[(Tc >= lo) & (Tc <= hi)]
+    if n_grid is not None:
+        Tc = np.union1d(Tc, np.linspace(lo, hi, n_grid))
+    if len(Tc) < 2:
+        return np.nan
 
-    # Find all roots within the interpolation interval
-    roots = interpolator.roots(extrapolate=False)
-
-    roots = roots[
-        (roots >= Tw.min()) &
-        (roots <= Tw.max())
-    ]
+    dU = f1(Tc) - f2(Tc)
+    roots = PchipInterpolator(Tc, dU).roots(extrapolate=False)
+    roots = roots[(roots >= lo) & (roots <= hi)]
 
     if len(roots) == 0:
         return np.nan
@@ -161,7 +162,7 @@ def crossing_point(T, U1, U2, window, target=None):
 
     return roots[np.argmin(np.abs(roots - target))]
 
-def jackknife_crossing(T, th1, rep1, th2, rep2, window):
+def jackknife_crossing(T1, th1, rep1, T2, th2, rep2, window):
     """
     Crossing temperature and jackknife error for two independent data sets.
     T: (n_T,) array of temperatures
@@ -181,7 +182,7 @@ def jackknife_crossing(T, th1, rep1, th2, rep2, window):
     rep2 = np.asarray(rep2)
 
     # Full-data crossing
-    Tx = crossing_point(T, th1, th2, window)
+    Tx = crossing_point(T1, th1, T2, th2, window)
 
     if not np.isfinite(Tx):
         raise ValueError("No valid crossing found for full datasets.")
@@ -191,13 +192,13 @@ def jackknife_crossing(T, th1, rep1, th2, rep2, window):
 
     # Dataset 1: leave one block out
     c1 = np.array([
-        crossing_point(T, r, th2, window, target=Tx)
+        crossing_point(T1, r, T2, th2, window, target=Tx)
         for r in rep1
     ])
 
     # Dataset 2: leave one block out
     c2 = np.array([
-        crossing_point(T, th1, r, window, target=Tx)
+        crossing_point(T1, th1, T2, r, window, target=Tx)
         for r in rep2
     ])
 
@@ -235,19 +236,23 @@ def read_temperatures(temp_file):
                 temps.append(float(parts[1]))
     return np.array(temps)
 
+def ReLU(x):
+    return np.maximum(0, x)
+
 def sigmoid(x):
     return 1 / (1 + np.exp(-x))
 
-def simple_ann(args, df): 
-    """Applies a simple artificial neural network transformation to the data."""
-    return sigmoid(args.a * np.abs(df.values) + args.bias)
+def simple_model(m, w1, b1, w2, b2):
+    m = np.abs(np.asarray(m))
+    h = ReLU(m * w1 + b1)
+    return sigmoid(h * w2 + b2)
 
-def get_metric(name, N, T):
+def get_metric(name, N):
     metrics = {
         "direct":         lambda M: M[1],
-        "susceptibility": lambda M: (M[2] - M[1]**2) * N / T,
-        "specific_heat":  lambda M: (M[2] - M[1]**2) / (N * T**2),
-        "binder":         lambda M: 1 - M[4] / (3 * M[2]**2),
+        "susceptibility": lambda M, T: (M[2] - M[1]**2) * N / T,
+        "specific_heat":  lambda M, T: (M[2] - M[1]**2) / (N * T**2),
+        "binder":         lambda M, T: 1 - M[4] / (3 * M[2]**2),
     }
     return metrics[name]
 
@@ -278,7 +283,7 @@ def plot_metric(args, parameter_data, parameter_error, temps, Tmean=None, Terr=N
 
     for i, L in enumerate(args.L):
         ax.errorbar(
-            temps, parameter_data[i], yerr=parameter_error[i],
+            temps[i], parameter_data[i], yerr=parameter_error[i],
             linestyle="-", marker=markers[i], markersize=3,
             markerfacecolor="white", markeredgecolor=colors[i], markeredgewidth=1.2,
             lw=1.4, color=colors[i], label=f"$L = {L}$",
@@ -297,7 +302,7 @@ def plot_metric(args, parameter_data, parameter_error, temps, Tmean=None, Terr=N
             linestyle="--",
             linewidth=1.5,
             alpha=0.85,
-            label=label_,
+            # label=label_,
             zorder=2,
         )
     if Tmean is not None and Terr is not None:
@@ -332,7 +337,7 @@ def plot_metric(args, parameter_data, parameter_error, temps, Tmean=None, Terr=N
     if args.show:
         plt.show()
 
-def plot_binder_crossover(args, curve_data, curve_error, T_eval, parameter_data, parameter_error, temps, Tmean, Terr):
+def plot_binder_crossover(args, curve_data, curve_error, T_evals, parameter_data, parameter_error, temps, Tmean, Terr):
     """
 
     Parameters:
@@ -355,11 +360,11 @@ def plot_binder_crossover(args, curve_data, curve_error, T_eval, parameter_data,
         )
 
         ax.plot(
-            T_eval, curve_data[i], color=colors[i], zorder=2,
+            T_evals[i], curve_data[i], color=colors[i], zorder=2,
         )
 
         ax.fill_between(
-            T_eval, curve_data[i] - curve_error[i], curve_data[i] + curve_error[i],
+            T_evals[i], curve_data[i] - curve_error[i], curve_data[i] + curve_error[i],
             color=colors[i], alpha=0.4, zorder=2,
         )
 
@@ -428,7 +433,7 @@ def parse_args():
                     help="Power i in d ln<O^i>/dbeta")
 
     # Output / analysis
-    p.add_argument("-s", "--save-path", default="plot.pdf",
+    p.add_argument("-s", "--save-path", default="plot",
                    help="Path to save the plot")
     p.add_argument("--tc", dest="t_c", type=float,
                    help="Critical temperature for the Ising model")
@@ -438,10 +443,16 @@ def parse_args():
                    help="T window around the Binder crossing, e.g. 2.2 2.35")
 
     # Parameters for simple ANN order parameter
-    p.add_argument("-a", "--a", type=float, default=1.0,
-                   help="Scaling for the simple ANN order parameter")
-    p.add_argument("-b", "--bias", type=float, default=0.0,
-                   help="Bias for the simple ANN order parameter")
+    p.add_argument("--w1", type=float, nargs="+", default=[1.0],
+                   help="Weights for the first layer of the simple ANN")
+    p.add_argument("--b1", type=float, nargs="+", default=[0.0],
+                   help="Biases for the first layer of the simple ANN")
+    p.add_argument("--w2", type=float, nargs="+", default=[1.0],
+                   help="Weights for the second layer of the simple ANN")
+    p.add_argument("--b2", type=float, nargs="+", default=[0.0],
+                   help="Biases for the second layer of the simple ANN")
+    p.add_argument("--json-path", nargs="+",
+                   help="Path to a JSON file containing the ANN parameters (overrides --w1, --b1, --w2, --b2)")
 
     # Optional plot aesthetics
     p.add_argument("--xlim", type=float, nargs=2, default=None,
@@ -473,6 +484,8 @@ if __name__ == "__main__":
     parameter_data = []
     parameter_errors = []
     replicates = []
+    T_evals = []
+    temps = []
 
     curve_data = []
     curve_error = []
@@ -482,11 +495,16 @@ if __name__ == "__main__":
         file_path = args.file_path[i]
 
         df = pd.read_csv(file_path, index_col=0, header=None)
-        temps = df.loc["temp"].values
+        temp = df.loc["temp"].values
         df = df.drop(index="temp")
 
         if args.op == "simple_ann":
-            input_array = simple_ann(args, df)
+            if args.json_path is not None:
+                with open(args.json_path[i], "r") as f:
+                    ann_params = json.load(f)
+                input_array = simple_model(df.values, ann_params["w1"], ann_params["b1"], ann_params["w2"], ann_params["b2"])
+            else:
+                input_array = simple_model(df.values, args.w1, args.b1, args.w2, args.b2)
         elif args.op == "mag":
             input_array = df.abs().to_numpy()
         else:
@@ -494,7 +512,7 @@ if __name__ == "__main__":
 
         if args.skip:
             input_array = input_array[:, 1:] 
-            temps = temps[1:]
+            temp = temp[1:]
 
         if args.metric == "dlnm":
             E = pd.read_csv(args.energy_file[i], index_col=0, header=None)
@@ -521,28 +539,34 @@ if __name__ == "__main__":
 
             curve_data.append(curve)
             curve_error.append(curve_err)
+            T_evals.append(T_eval)
 
-            stat = get_metric(args.metric, args.N[i], temps)
+            stat = get_metric(args.metric, args.N[i])
             parameter, parameter_error, _ = block_jackknife(
-                input_array, stat, num_blocks=args.bins, return_replicates=True)
+                input_array, stat, T=temp, num_blocks=args.bins, return_replicates=True)
 
         else: 
-            stat = get_metric(args.metric, args.N[i], temps)
-            
-            parameter, parameter_error, theta_i = block_jackknife(
-                input_array, stat, num_blocks=args.bins, return_replicates=True)
+            stat = get_metric(args.metric, args.N[i])
+            if args.metric == "direct": 
+                parameter, parameter_error, theta_i = block_jackknife(
+                    input_array, stat, num_blocks=args.bins, return_replicates=True)
+
+            else: 
+                parameter, parameter_error, theta_i = block_jackknife(
+                    input_array, stat, T=temp, num_blocks=args.bins, return_replicates=True)
 
         parameter_data.append(parameter)
         parameter_errors.append(parameter_error)
         replicates.append(theta_i)
+        temps.append(temp)
 
     if args.metric == "binder" and args.cw is not None:
         Ts, dTs, Lpairs = [], [], []
         lines = []
         for i, j in itertools.combinations(range(len(args.L)), 2):
             Tx, dTx = jackknife_crossing(
-                T_eval, curve_data[i], replicates[i],
-                curve_data[j], replicates[j],
+                T_evals[i], curve_data[i], replicates[i],
+                T_evals[j], curve_data[j], replicates[j],
                 args.cw,
             )
             Ts.append(Tx); dTs.append(dTx)
@@ -576,7 +600,7 @@ if __name__ == "__main__":
             # Save text_string as a txt file
             Path(args.save_path + ".txt").write_text("\n".join(lines) + "\n")
 
-        plot_binder_crossover(args, curve_data, curve_error, T_eval, parameter_data, parameter_errors, temps, Tmean, Terr)
+        plot_binder_crossover(args, curve_data, curve_error, T_evals, parameter_data, parameter_errors, temps, Tmean, Terr)
     else: 
         plot_metric(args, parameter_data, parameter_errors, temps, Tmean=args.t_c, Terr=None)
 

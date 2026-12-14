@@ -269,7 +269,7 @@ def jackknife_multi_histogram(quantity, E, m, temps, N, num_bins=50, num_blocks=
 
     iE = np.clip(np.digitize(E, E_bins) - 1, 0, num_bins - 1)
     iM = np.clip(np.digitize(M, M_bins) - 1, 0, num_bins - 1)
- 
+
     t = np.arange(n_temps)[None, :]
     flat = (t * num_bins + iE) * num_bins + iM
 
@@ -596,6 +596,9 @@ def plot_peak_scaling(args):
         data_err = np.array(data["V_errs"])
         peak_values = np.array([np.max(data_values[a]) for a in range(len(data_values))])
         peak_errors = np.array([data_err[a, np.argmax(data_values[a])] for a in range(len(data_err))])
+
+        peak_temps = np.array([data["Ts"][a, np.argmax(data_values[a])] for a in range(len(data_values))])
+        print(f"Peak temperatures for L = {Ls}: {peak_temps}")
 
         plt.errorbar(Ls, peak_values, yerr=peak_errors, color=colors[i], fmt=markers[i])
 

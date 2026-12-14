@@ -132,6 +132,16 @@ def main():
     res.to_csv(args.out, index=False)
     print(f"\nSaved predictions to {args.out}")
 
+    print("\nTotal time for all L using 40 temperatures, L² sweeps: ")
+    for r in df.itertuples():
+        Ls = args.L3d if is_3d(r.solver, r.lattice) else args.L
+        total_s = sum(model(L, r.A, r.p) * args.scale * L**2 * 40 * 4 * 2 for L in Ls)
+        print(f"  {curve_label(r):<42s} total = {human(total_s)} "
+              f"(slurm time {slurm_time(total_s * args.margin)})")
+    print(f"\nTotal time for all curves and L using 40 temperatures, L² sweeps: "
+          f"{human(res['est_s'].sum() * args.scale)} "
+          f"(slurm time {slurm_time(res['requested_s'].sum())})")
+
     if args.budget_hours:
         budget_s = args.budget_hours * 3600 / args.margin / args.scale
         print(f"\nMax L finishing within {args.budget_hours:g} h "

@@ -5,6 +5,7 @@ benchmarks_v1/
 analyze/plotting/__pycache__/
 analyze/__pycache__/
 build-asan/
+analyze/test
 
 # Ignore compiled files
 run_ising_solvers.sh

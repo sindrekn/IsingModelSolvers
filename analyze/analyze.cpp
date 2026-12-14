@@ -619,6 +619,7 @@ Args parse_args(int argc, char** argv) {
         else if (a == "--dir-path") { args.dir_path = need_value(i); }
         else if (a == "--temp-path") { args.temp_path = need_value(i); }
         else if (a == "--save-path") { args.save_path = need_value(i); }
+        else if (a == "--print-snapshot") { print_lattice_snapshots(need_value(i), args.N); return args; }
         else throw std::invalid_argument("Unknown argument: " + a);
     }
     if (!(have_op && have_N && have_L && have_t && have_r)) {
