@@ -75,7 +75,7 @@ class SpinSequence(keras.utils.Sequence):
 # ---------- Training ----------
 
 def create_and_train_model(temps, packed_by_temp, N_NODES, T_c):
-    packed = np.concatenate(packed_by_temp)           # small: packed bits only
+    packed = np.concatenate(packed_by_temp)
     labels = np.concatenate([np.full(len(p), t < T_c, dtype=np.float32)
                              for t, p in zip(temps, packed_by_temp)])
 
@@ -192,55 +192,6 @@ def get_metric(name, N, T):
     }
     return metrics[name]
 
-def block_jackknife(x, stat, n_blocks=20, return_replicates=False):
-    """
-    Returns the jackknife estimate of the statistic and its error.
-
-    x: data of size (n_samples, n_T) 
-    stat: function of moment dict -> (n_T,) array 
-    (Ex of stat: stat = lambda M: 1.0 - M[4] / (3.0 * M[2]**2), 
-    the Binder cumulant)
-    
-    LLM-assisted
-    ------------
-    Tool: Claude (October 2026)
-    Role: Generated the block jackknife function 
-    for computing statistics and errors from data.
-    """
-    n = (x.shape[0] // n_blocks) * n_blocks
-    b = n // n_blocks
-    x = x[:n]
-    S = {k: (x**k).reshape(n_blocks, b, -1).sum(axis=1) for k in (1, 2, 4)}
-    full = {k: S[k].sum(axis=0) / n for k in S}
-    loo  = {k: (S[k].sum(axis=0) - S[k]) / (n - b) for k in S}
-    theta, theta_i = stat(full), stat(loo)
-    err = np.sqrt((n_blocks - 1) * np.var(theta_i, axis=0, ddof=0))
-    if return_replicates:
-        return theta, err, theta_i
-    return theta, err
-
-def plot_result(temps, N_NODES, T_c, bs=256, model=None, packed_by_temp=None, preds=None):
-    import matplotlib.pyplot as plt
-    if preds is None:
-        preds = []
-        for p in packed_by_temp:
-            preds.append(np.concatenate([model.predict_on_batch(unpack_spins(p[j:j + bs], N_NODES))
-                                    for j in range(0, len(p), bs)]).squeeze(-1))
-        preds = np.array(preds).T
-        print(preds.shape)
-
-    mean, err = block_jackknife(preds, get_metric("direct", N_NODES, temps))
-    print(len(mean))
-    print(len(temps))
-
-    plt.figure(figsize=(10, 6))
-    plt.errorbar(temps, mean, yerr=err, marker='o', label='Mean prediction')
-    plt.axvline(T_c, ls='--', color='k', label='$T_c$')
-    plt.xlabel('Temperature')
-    plt.ylabel('Mean P(ordered)')
-    plt.legend()
-    plt.show()
-
 def model_pred(model, packed_by_temp, n_nodes, bs=256):
     preds = []
     for p in packed_by_temp:
@@ -261,7 +212,6 @@ def parse_args():
     p.add_argument("--simple-model-path", default=None, help="Path to the simple model data file (csv file).")
 
     p.add_argument("--train", action="store_true", help="Flag to indicate training mode.")
-    p.add_argument("--plot", action="store_true", help="Flag to indicate plotting mode.")
     p.add_argument("--pred", action="store_true", help="Flag to indicate prediction mode.")
     p.add_argument("--simple", action="store_true", help="Flag to indicate simple model mode.")
 
@@ -311,13 +261,4 @@ if __name__ == "__main__":
         df.to_csv(args.pred_path, index=True, header=False)
         print("Predictions saved to: ", args.pred_path)
 
-    if args.plot:
-        if args.pred_path is None: 
-            plot_result(temps, n_nodes, args.t_c, model=model, packed_by_temp=packed_by_temp)
-        else: 
-            df = pd.read_csv(args.pred_path, header=None, index_col=0)
-            temps = df.loc["temp"].to_numpy()
-            preds = df.drop(index="temp").to_numpy()
-
-            plot_result(temps, n_nodes, args.t_c, preds=preds)
 
