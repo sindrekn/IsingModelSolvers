@@ -1,3 +1,60 @@
+// =============================================================================
+// analyze.cpp: observables from bit-packed Ising snapshot files
+//
+// Reads binary spin snapshots produced by the simulation (one file per
+// temperature index and run), computes an observable for every snapshot, and
+// writes the result as a CSV with one column per temperature.
+//
+// Observables (-op):
+//   magnetization  Mean spin per site, m = (1/N) * sum_i s_i
+//   energyNN       Nearest-neighbour Ising energy (total, not per spin) on a
+//                  quadratic, triangular, honeycomb or cubic lattice
+//   energyLRIM     Long-range Ising energy per spin with kernel
+//                  K(r) ~ r^-(2+sigma), evaluated by FFT (FFTW) on a 2D
+//                  periodic lattice
+//
+// Input layout:
+//   <dir-path>/temp_<t>/Snapshots_<r>.dat   t = 0..num_temps-1, r = 0..num_runs-1
+//   Each file: repeated [uint64 num_words][num_words x uint64 bit-packed spins]
+//   (bit = 1 -> +1, bit = 0 -> -1)
+//   <temp-path>: text file, one header line, then rows whose 2nd column is the
+//   temperature for that temp_<t> directory.
+//
+// Output CSV (--save-path):
+//   header "temp,T_0,T_1,..."; rows "snapshot_<k>,v_0,v_1,..."
+//   Snapshots from all runs are concatenated per temperature.
+//   All temperatures must have the same number of snapshots.
+//
+// Compile:
+//   g++ -O3 -march=native -std=c++17 analyze.cpp -o analyze -lfftw3
+//
+// Usage:
+//   ./analyze -op <magnetization|energyNN|energyLRIM> -N <num_spins> -L <L>
+//             -t <num_temps> -r <num_runs> --dir-path <dir> --temp-path <file>
+//             --save-path <out.csv> [-ltype <lattice>] [-J <coupling>]
+//             [--sigma <sigma>]
+//
+// Examples:
+//   # Magnetization, 64x64 lattice, 40 temperatures, 10 runs each
+//   ./analyze -op magnetization -N 4096 -L 64 -t 40 -r 10 \
+//             --dir-path data/L64 --temp-path data/L64/temps.txt \
+//             --save-path out/mag_L64.csv
+//
+//   # Nearest-neighbour energy, triangular lattice, J = 1
+//   ./analyze -op energyNN -ltype triangular -J 1.0 -N 4096 -L 64 -t 40 -r 10 \
+//             --dir-path data/L64 --temp-path data/L64/temps.txt \
+//             --save-path out/energy_L64.csv
+//
+//   # Long-range energy with sigma = 1.5
+//   ./analyze -op energyLRIM --sigma 1.5 -N 4096 -L 64 -t 40 -r 10 \
+//             --dir-path data/L64 --temp-path data/L64/temps.txt \
+//             --save-path out/energyLRIM_L64.csv
+//
+//   # Print the spins and magnetization of every snapshot in one file
+//   ./analyze -N 4096 --print-snapshot data/L64/temp_0/Snapshots_0.dat
+// =============================================================================
+
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -106,7 +163,7 @@ std::vector<int> unpack_spins(const std::vector<uint64_t>& state, int num_spins)
 // Lattice neighbors
 // ---------------------------------------------------------------------------
 
-std::vector<int> neighbors_quadratic(int L) {
+std::vector<int> neighbors_square(int L) {
     int N = L * L;
     std::vector<int> neigh(N * 4);
 
@@ -250,8 +307,8 @@ struct LatticeNN {
 };
 
 LatticeNN makeNN(const std::string& lattice_type, int L) {
-    if (lattice_type == "quadratic") {
-        return {2, 4, neighbors_quadratic(L)};
+    if (lattice_type == "square") {
+        return {2, 4, neighbors_square(L)};
     } else if (lattice_type == "triangular") {
         return {2, 6, neighbors_triangular(L, L)};
     } else if (lattice_type == "honeycomb") {
@@ -273,7 +330,7 @@ class EnergyNN {
             for (int i = 0; i < N; ++i)
                 for (int n = 0; n < z; ++n)
                     acc += spins[i] * spins[lattice_.neighbors[i * z + n]];
-            return -0.5 * J_ * static_cast<double>(acc);   // each bond seen twice
+            return -0.5 * J_ * static_cast<double>(acc) / N;   // each bond seen twice
         }
     private:
         const LatticeNN& lattice_;
@@ -418,66 +475,6 @@ std::vector<double> read_temperatures(const std::string& temp_file) {
     return temps;
 }
 
-// NOTE: 2D only (L = sqrt(N)).
-std::vector<int64_t> build_regions(int64_t N, int64_t A)
-{
-    const int64_t num_regions = N / (A * A);
-    const int64_t L = static_cast<int64_t>(std::sqrt(static_cast<double>(N)));
-    const int64_t Asize = L / A;
-    const int64_t region_size = A * A;
-
-    std::vector<int64_t> regions(num_regions * region_size, 0);
-
-    int64_t a = 0;
-    for (int64_t arow = 0; arow < Asize; ++arow) {
-        for (int64_t acol = 0; acol < Asize; ++acol) {
-            int64_t i = 0;
-            for (int64_t row = arow * A; row < (arow + 1) * A; ++row) {
-                for (int64_t col = acol * A; col < (acol + 1) * A; ++col) {
-                    regions[a * region_size + i] = row * L + col;
-                    ++i;
-                }
-            }
-            ++a;
-        }
-    }
-    return regions;
-}
-
-std::vector<double> return_regmag(
-    const std::string& filepath,
-    int num_spins,
-    int A,
-    double v0,
-    double w,
-    double b)
-{
-    std::vector<double> y;
-    SnapshotReader reader(filepath, num_spins);
-
-    const int region_size = A * A;
-    const int num_regions = num_spins / region_size;
-    const std::vector<int64_t> regions = build_regions(num_spins, A);
-
-    while (auto state = reader.next()) {
-        auto spins = unpack_spins(*state, num_spins);
-
-        double psi_sum = 0.0;
-        for (int a = 0; a < num_regions; ++a) {
-            const int64_t* idx = &regions[static_cast<size_t>(a) * region_size];
-            int s = 0;
-            for (int i = 0; i < region_size; ++i)
-                s += spins[idx[i]];
-
-            const double m = static_cast<double>(s) / region_size;
-            psi_sum += ReLu(std::abs(m) + b);
-        }
-
-        y.push_back(sigmoid(w * psi_sum + v0));
-    }
-    return y;
-}
-
 // ---------------------------------------------------------------------------
 // CSV export (ported from the Python script)
 // ---------------------------------------------------------------------------
@@ -490,10 +487,6 @@ struct Args {
     int L;
     int num_temps = 0;
     int num_runs = 0;
-    int A;
-    double v0 = 0.0;
-    double w = 1.0;
-    double b = 0.0;
     double sigma = 0.0;
     std::string dir_path;
     std::string temp_path;
@@ -562,25 +555,14 @@ void save_energyLRIM(const Args& args) {
     });
 }
 
-void save_regmag(const Args& args) {
-    if (args.N % (args.A * args.A) != 0) {
-        throw std::invalid_argument("num_spins (" + std::to_string(args.N) +
-                                    ") must be divisible by A^2 (" + std::to_string(args.A * args.A) +
-                                    ") for regmag calculation.");
-    }
-    save_observable(args, [&](const std::string& f) {
-        return return_regmag(f, args.N, args.A, args.v0, args.w, args.b);
-    });
-}
-
 // ---------------------------------------------------------------------------
 // CLI
 // ---------------------------------------------------------------------------
 
 static void print_usage(const char* prog) {
     std::cerr
-        << "Usage: " << prog << " -op <magnetization|energyLRIM|regmag> -N <sizes...> -I <solver> -t <num_temps> -r <num_runs>\n"
-        << "         [-ltype <lattice_type>] [-J <coupling>] [-si <sigma_index>] [-A <region sizes...>] [-v0 <x>] [-w <x>] [-b <x>] [--base-root <dir>]\n";
+        << "Usage: " << prog << " -op <magnetization|energyLRIM> -N <size> -t <num_temps> -r <num_runs>\n"
+        << "         [-ltype <lattice_type>] [-J <coupling>] [-sigma <sigma_value>] [--dir-path <dir>] [--temp-path <temp>] [--save-path <save>] [-ltype <lattice_type>]\n";
 }
 
 static bool is_flag(const std::string& s) {
@@ -601,20 +583,15 @@ Args parse_args(int argc, char** argv) {
         return v;
     };
 
-    bool have_op = false, have_N = false, have_L = false, have_t = false, have_r = false;
+    bool have_op = false, have_N = false, have_t = false, have_r = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "-op" || a == "--order-parameter") { args.order_parameter = need_value(i); have_op = true; }
         else if (a == "-ltype" || a == "--lattice-type") { args.lattice_type = need_value(i); }
         else if (a == "-J" || a == "--coupling") { args.J = std::stod(need_value(i)); }
-        else if (a == "-L" || a == "--lattice-size") { args.L = std::stoi(need_value(i)); have_L = true; }
         else if (a == "-N" || a == "--num-spins") { args.N = std::stoi(need_value(i)); have_N = true; }
         else if (a == "-t" || a == "--num-temps") { args.num_temps = std::stoi(need_value(i)); have_t = true; }
         else if (a == "-r" || a == "--num-runs") { args.num_runs = std::stoi(need_value(i)); have_r = true; }
-        else if (a == "-A" || a == "--A") { args.A = std::stoi(need_value(i)); }
-        else if (a == "-v0" || a == "--v0") { args.v0 = std::stod(need_value(i)); }
-        else if (a == "-w" || a == "--w") { args.w = std::stod(need_value(i)); }
-        else if (a == "-b" || a == "--b") { args.b = std::stod(need_value(i)); }
         else if (a == "--sigma") { args.sigma = std::stod(need_value(i)); }
         else if (a == "--dir-path") { args.dir_path = need_value(i); }
         else if (a == "--temp-path") { args.temp_path = need_value(i); }
@@ -622,7 +599,7 @@ Args parse_args(int argc, char** argv) {
         else if (a == "--print-snapshot") { print_lattice_snapshots(need_value(i), args.N); return args; }
         else throw std::invalid_argument("Unknown argument: " + a);
     }
-    if (!(have_op && have_N && have_L && have_t && have_r)) {
+    if (!(have_op && have_N && have_t && have_r)) {
         throw std::invalid_argument("Missing required argument(s)");
     }
     return args;
@@ -652,11 +629,6 @@ int main(int argc, char** argv) {
             save_energyNN(args);
         } else if (args.order_parameter == "magnetization") {
             save_magnetization(args);
-        } else if (args.order_parameter == "regmag") {
-            if (args.A <= 0) {
-                throw std::invalid_argument("regmag needs A > 0, but got A=" + std::to_string(args.A));
-            }
-            save_regmag(args);
         } else {
             throw std::invalid_argument("Unknown order parameter: " + args.order_parameter);
         }
